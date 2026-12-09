@@ -27,14 +27,14 @@ from app.schemas.grievance import (
     GrievanceUpdate,
 )
 from app.ws import manager
+from app.mailer import queue_notification_emails
+
 
 router = APIRouter(prefix="/grievances", tags=["Grievances"])
 
 WINDOW_SECONDS = 24 * 60 * 60
 MAX_SUBMISSIONS = 3
 
-# Use a stable secret configured in the server environment. The fallback
-# keeps local development working, but resets rate-limit identities on restart.
 _RATE_LIMIT_SALT = os.getenv(
     "GRIEVANCE_RATE_LIMIT_SALT"
 ) or secrets.token_hex(32)
@@ -47,7 +47,9 @@ def enforce_submission_limit(
     current_user: User = Depends(get_current_user),
 ) -> None:
     """Validate the user and rate-limit without storing their identity."""
+
     now = time.time()
+
     user_key = hmac.new(
         _RATE_LIMIT_SALT.encode("utf-8"),
         str(current_user.id).encode("utf-8"),
@@ -55,13 +57,13 @@ def enforce_submission_limit(
     ).hexdigest()
 
     with _rate_limit_lock:
-        # Prune expired entries so the in-memory map does not grow forever.
         for key in list(_submission_times):
             active = [
                 stamp
                 for stamp in _submission_times[key]
                 if now - stamp < WINDOW_SECONDS
             ]
+
             if active:
                 _submission_times[key] = active
             else:
@@ -82,7 +84,6 @@ def enforce_submission_limit(
                 ),
             )
 
-        # Count this attempt before processing the request.
         recent.append(now)
         _submission_times[user_key] = recent
 
@@ -102,6 +103,7 @@ def submit_grievance(
 ):
     # Do not accept or read current_user in this handler.
     body = data.body.strip()
+
     if not 10 <= len(body) <= 3000:
         raise HTTPException(
             status_code=422,
@@ -109,6 +111,7 @@ def submit_grievance(
         )
 
     subject = data.subject.strip() if data.subject else None
+
     if subject == "":
         subject = None
 
@@ -130,16 +133,19 @@ def submit_grievance(
     db.add(grievance)
     db.commit()
 
-    # Notify only active superadmins. The event has no sender, subject,
-    # grievance ID, body or category.
+    # Notify only active superadmins.
+    # Do not include confidential grievance information.
+    superadmins = db.query(User).filter(
+        User.is_active.is_(True),
+        User.role == RoleEnum.superadmin,
+    ).all()
+
     superadmin_ids = [
-        str(user_id)
-        for (user_id,) in db.query(User.id).filter(
-            User.is_active.is_(True),
-            User.role == RoleEnum.superadmin,
-        ).all()
+        str(user.id)
+        for user in superadmins
     ]
 
+    # Existing in-app WebSocket notification.
     if superadmin_ids:
         background_tasks.add_task(
             manager.send_to_users,
@@ -151,6 +157,18 @@ def submit_grievance(
                 "target": "/grievances/inbox",
             },
         )
+
+    # Email notification to active superadmins.
+    queue_notification_emails(
+        background_tasks=background_tasks,
+        recipients=superadmins,
+        title="A new grievance was received",
+        message=(
+            "A new confidential grievance has been submitted "
+            "and is awaiting your attention. "
+            "Please log in to the system and open the grievances inbox."
+        ),
+    )
 
     return {"ok": True}
 
@@ -167,12 +185,17 @@ def list_grievances(
 
     if kind is not None:
         query = query.filter(Grievance.kind == kind)
+
     if status is not None:
         query = query.filter(Grievance.status == status)
+
     if category is not None:
         query = query.filter(Grievance.category == category)
 
-    return query.order_by(Grievance.created_at.desc(), Grievance.id.desc()).all()
+    return query.order_by(
+        Grievance.created_at.desc(),
+        Grievance.id.desc(),
+    ).all()
 
 
 @router.patch("/{grievance_id}", response_model=GrievanceResponse)
@@ -189,14 +212,20 @@ def update_grievance(
     )
 
     if grievance is None:
-        raise HTTPException(status_code=404, detail="Grievance not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Grievance not found",
+        )
 
     grievance.status = data.status
+
     grievance.admin_note = (
         data.admin_note.strip() if data.admin_note else None
     )
+
     grievance.updated_at = datetime.utcnow()
 
     db.commit()
     db.refresh(grievance)
+
     return grievance

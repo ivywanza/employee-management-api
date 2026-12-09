@@ -2,7 +2,7 @@
 import uuid
 import re
 from datetime import date, timedelta
-
+from sqlalchemy.orm import joinedload
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
@@ -293,24 +293,54 @@ def my_leave_requests(
 
 
 
+
 @router.get("/", response_model=list[LeaveRequestResponse])
 def list_leave_requests(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_hr_or_superadmin),
 ):
-    # HR can see all employees' leave requests.
-    # Superadmins can also see every request.
-    return (
+    leave_requests = (
         db.query(LeaveRequest)
+        .options(joinedload(LeaveRequest.user))
         .order_by(LeaveRequest.submitted_at.desc())
         .all()
     )
+
+    results = []
+
+    for leave in leave_requests:
+        employee = leave.user
+
+        results.append({
+            "id": leave.id,
+            "user_id": leave.user_id,
+            "applicant_name": employee.full_name if employee else None,
+            "organisation": employee.organisation if employee else None,
+            "department": (
+                leave.department if employee else None
+            ),
+            "leave_type": leave.leave_type,
+            "start_date": leave.start_date,
+            "end_date": leave.end_date,
+            "days": leave.days,
+            "reason": leave.reason,
+            "emergency_contact_name": leave.emergency_contact_name,
+            "emergency_contact_phone": leave.emergency_contact_phone,
+            "status": leave.status,
+            "reviewed_by": leave.reviewed_by,
+            "submitted_at": leave.submitted_at,
+        })
+
+    return results
+
+
 
 
 @router.patch("/{leave_id}/review", response_model=LeaveRequestResponse)
 def review_leave_request(
     leave_id: uuid.UUID,
     status: LeaveStatusEnum,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_hr_or_superadmin),
 ):
@@ -345,13 +375,16 @@ def review_leave_request(
             detail="Applicant not found",
         )
 
- 
     # An employee cannot review their own request.
     if applicant.id == current_user.id:
         raise HTTPException(
             status_code=403,
             detail="You cannot review your own leave request.",
         )
+
+    # Do not send duplicate decision emails if the status
+    # has not actually changed.
+    previous_status = leave.status
 
     # Recheck capacity before approval.
     if status == LeaveStatusEnum.approved:
@@ -362,8 +395,6 @@ def review_leave_request(
             exclude_id=leave.id,
         )
 
-        # Prevent another active request from overlapping
-        # this employee's leave.
         check_employee_overlap(
             db,
             leave.user_id,
@@ -377,5 +408,54 @@ def review_leave_request(
 
     db.commit()
     db.refresh(leave)
+
+    # Email the employee after the decision is saved.
+    if previous_status != status and applicant.email:
+        if status == LeaveStatusEnum.approved:
+            email_title = "Your leave request has been approved"
+
+            email_message = (
+                f"Hello {applicant.full_name},\n\n"
+                "Your leave request has been approved.\n\n"
+                f"Leave type: {leave.leave_type}\n"
+                f"Start date: {leave.start_date}\n"
+                f"End date: {leave.end_date}\n\n"
+                f"Reviewed by: {current_user.full_name}\n\n"
+                "Please log in to the staff portal to view your leave details."
+            )
+
+        elif status == LeaveStatusEnum.rejected:
+            email_title = "Your leave request has been rejected"
+
+            email_message = (
+                f"Hello {applicant.full_name},\n\n"
+                "Your leave request has been rejected.\n\n"
+                f"Leave type: {leave.leave_type}\n"
+                f"Start date: {leave.start_date}\n"
+                f"End date: {leave.end_date}\n\n"
+                f"Reviewed by: {current_user.full_name}\n\n"
+                "Please log in to the staff portal for further details."
+            )
+
+        else:
+            email_title = "Your leave request has been updated"
+
+            email_message = (
+                f"Hello {applicant.full_name},\n\n"
+                "Your leave request status has been updated.\n\n"
+                f"New status: {status.value}\n"
+                f"Leave type: {leave.leave_type}\n"
+                f"Start date: {leave.start_date}\n"
+                f"End date: {leave.end_date}\n\n"
+                f"Updated by: {current_user.full_name}\n\n"
+                "Please log in to the staff portal to view the update."
+            )
+
+        queue_notification_emails(
+            background_tasks=background_tasks,
+            recipients=[applicant],
+            title=email_title,
+            message=email_message,
+        )
 
     return leave

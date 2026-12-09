@@ -1,6 +1,8 @@
+
 from datetime import datetime
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -21,6 +23,8 @@ from app.schemas.asset import (
     AssetRequestReview,
     AssetUpdate,
 )
+from app.mailer import queue_notification_emails
+
 
 router = APIRouter(prefix="/assets", tags=["Assets"])
 
@@ -47,6 +51,17 @@ def require_superadmin(
             detail="Superadmin permission is required.",
         )
     return user
+
+
+def get_asset_request_reviewers(db: Session) -> list[User]:
+    users = db.query(User).all()
+
+    return [
+        user
+        for user in users
+        if getattr(user, "is_active", True)
+        and role_name(user) in {"admin", "superadmin"}
+    ]
 
 
 def asset_result(asset: Asset) -> dict:
@@ -103,8 +118,13 @@ def list_assets(
 
     if status:
         allowed = {item.value for item in AssetStatus}
+
         if status not in allowed:
-            raise HTTPException(status_code=422, detail="Invalid asset status.")
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid asset status.",
+            )
+
         query = query.filter(Asset.status == status)
 
     if category:
@@ -113,6 +133,7 @@ def list_assets(
         )
 
     assets = query.order_by(Asset.name.asc()).all()
+
     return [asset_result(item) for item in assets]
 
 
@@ -132,6 +153,7 @@ def my_assigned_assets(
         .order_by(Asset.name.asc())
         .all()
     )
+
     return [asset_result(item) for item in assets]
 
 
@@ -148,6 +170,7 @@ def create_asset(
         db.commit()
     except IntegrityError:
         db.rollback()
+
         raise HTTPException(
             status_code=409,
             detail="That asset tag already exists.",
@@ -159,6 +182,7 @@ def create_asset(
         .filter(Asset.id == asset.id)
         .one()
     )
+
     return asset_result(asset)
 
 
@@ -175,8 +199,12 @@ def update_asset(
         .filter(Asset.id == asset_id)
         .first()
     )
+
     if not asset:
-        raise HTTPException(status_code=404, detail="Asset not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Asset not found.",
+        )
 
     changes = payload.model_dump(exclude_unset=True)
 
@@ -209,6 +237,7 @@ def update_asset(
         db.commit()
     except IntegrityError:
         db.rollback()
+
         raise HTTPException(
             status_code=409,
             detail="The asset tag is already in use.",
@@ -220,6 +249,7 @@ def update_asset(
         .filter(Asset.id == asset.id)
         .one()
     )
+
     return asset_result(asset)
 
 
@@ -230,6 +260,7 @@ def update_asset(
 )
 def create_asset_request(
     payload: AssetRequestCreate,
+    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -268,6 +299,23 @@ def create_asset_request(
         .filter(AssetRequest.id == item.id)
         .one()
     )
+
+    # Notify active admins and superadmins.
+    reviewers = get_asset_request_reviewers(db)
+
+    queue_notification_emails(
+        background_tasks=background_tasks,
+        recipients=reviewers,
+        title="New asset request submitted",
+        message=(
+            f"{user.full_name} has submitted a new asset request. "
+            f"Item: {item.item_name}. "
+            f"Category: {item.category}. "
+            f"Purpose: {item.purpose}. "
+            "Please log in to the system to review the request."
+        ),
+    )
+
     return request_result(item)
 
 
@@ -289,6 +337,7 @@ def my_asset_requests(
         .order_by(AssetRequest.created_at.desc())
         .all()
     )
+
     return [request_result(item) for item in items]
 
 
@@ -308,14 +357,19 @@ def list_asset_requests(
 
     if status:
         allowed = {item.value for item in AssetRequestStatus}
+
         if status not in allowed:
             raise HTTPException(
                 status_code=422,
                 detail="Invalid request status.",
             )
+
         query = query.filter(AssetRequest.status == status)
 
-    items = query.order_by(AssetRequest.created_at.desc()).all()
+    items = query.order_by(
+        AssetRequest.created_at.desc()
+    ).all()
+
     return [request_result(item) for item in items]
 
 
@@ -326,6 +380,7 @@ def list_asset_requests(
 def review_asset_request(
     request_id: UUID,
     payload: AssetRequestReview,
+    background_tasks: BackgroundTasks,
     user: User = Depends(require_superadmin),
     db: Session = Depends(get_db),
 ):
@@ -377,6 +432,7 @@ def review_asset_request(
         asset.status = AssetStatus.assigned
         asset.assigned_to_id = item.requested_by_id
         asset.updated_at = datetime.utcnow()
+
         item.asset_id = asset.id
         item.status = AssetRequestStatus.approved
 
@@ -388,6 +444,7 @@ def review_asset_request(
         if payload.review_note
         else None
     )
+
     item.reviewed_by_id = user.id
     item.reviewed_at = datetime.utcnow()
 
@@ -402,4 +459,55 @@ def review_asset_request(
         .filter(AssetRequest.id == item.id)
         .one()
     )
+
+    # Notify the employee of the review decision.
+    employee = item.requester
+
+    if employee and employee.email:
+        if item.status == AssetRequestStatus.approved:
+            email_title = "Your asset request has been approved"
+
+            assigned_asset = (
+                item.asset.name if item.asset else item.item_name
+            )
+
+            email_message = (
+                f"Hello {employee.full_name}, your request for "
+                f"{item.item_name} has been approved. "
+                f"The assigned asset is {assigned_asset}. "
+            )
+
+            if item.review_note:
+                email_message += (
+                    f"Review note: {item.review_note}. "
+                )
+
+            email_message += (
+                "Please log in to the system for more details."
+            )
+
+        else:
+            email_title = "Your asset request has been rejected"
+
+            email_message = (
+                f"Hello {employee.full_name}, your request for "
+                f"{item.item_name} has been rejected. "
+            )
+
+            if item.review_note:
+                email_message += (
+                    f"Review note: {item.review_note}. "
+                )
+
+            email_message += (
+                "Please log in to the system for more details."
+            )
+
+        queue_notification_emails(
+            background_tasks=background_tasks,
+            recipients=[employee],
+            title=email_title,
+            message=email_message,
+        )
+
     return request_result(item)

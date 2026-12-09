@@ -4,6 +4,7 @@ from datetime import date
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.models.department import Department
 from app.database import get_db
 from app.auth.dependencies import get_current_user
 from app.models.user import User, RoleEnum
@@ -11,6 +12,7 @@ from app.models.sale import MonthlySale
 from app.models.notification import Notification
 from app.schemas.sale import SaleCreate, SaleResponse, SaleReviewResponse
 from app.ws import manager
+from app.mailer import queue_notification_emails
 
 router = APIRouter(prefix="/sales", tags=["Monthly Sales"])
 
@@ -52,7 +54,7 @@ def create_sale(
         month=sale_data.month,
     )
 
-    # Find every Admin, HR and Super Admin across all organisations.
+    # Find all active Admin, HR and Super Admin users.
     reviewers = (
         db.query(User)
         .filter(
@@ -60,23 +62,27 @@ def create_sale(
                 RoleEnum.admin,
                 RoleEnum.hr,
                 RoleEnum.superadmin,
-            ])
+            ]),
+            User.is_active.is_(True),
         )
         .all()
     )
 
     title = "New monthly sales submitted"
+
     message = (
         f"{current_user.full_name} submitted sales for "
         f"{sale_data.item}, reporting month "
         f"{sale_data.month.strftime('%B %Y')}, "
         f"amount KSh {sale_data.amount}."
     )
+
     target = "/monthly-sales/review"
 
     # Save the sale and its notifications together.
     try:
         db.add(new_sale)
+        db.flush()
 
         for reviewer in reviewers:
             notification = Notification(
@@ -94,7 +100,7 @@ def create_sale(
         db.rollback()
         raise
 
-    # Send live notifications after the database commit.
+    # Send live WebSocket notifications after database commit.
     if reviewers:
         recipient_ids = [reviewer.id for reviewer in reviewers]
 
@@ -107,6 +113,14 @@ def create_sale(
                 "message": message,
                 "target": target,
             },
+        )
+
+        # Send email notifications to the same reviewers.
+        queue_notification_emails(
+            background_tasks,
+            reviewers,
+            title,
+            message,
         )
 
     return new_sale
@@ -148,8 +162,9 @@ def review_sales(
     require_sales_admin(current_user)
 
     query = (
-        db.query(MonthlySale, User)
+        db.query(MonthlySale, User, Department)
         .join(User, MonthlySale.user_id == User.id)
+        .outerjoin(Department, Department.id == User.department_id)
         .filter(User.organisation == "bella_organics")
     )
 
@@ -179,6 +194,7 @@ def review_sales(
             updated_at=sale.updated_at,
             associate_name=associate.full_name,
             associate_email=associate.email,
+            department=department.name if department else None,
         )
-        for sale, associate in records
+        for sale, associate, department in records
     ]

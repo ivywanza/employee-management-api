@@ -1,11 +1,16 @@
 
 import os
 import smtplib
+import logging
+
 from email.message import EmailMessage
 from html import escape
 from pathlib import Path
 
 from dotenv import load_dotenv
+from fastapi import BackgroundTasks
+
+logger = logging.getLogger(__name__)
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -16,6 +21,7 @@ SMTP_USER = os.getenv("SMTP_USER")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
 EMAIL_FROM = os.getenv("EMAIL_FROM", SMTP_USER)
 SITE_URL = (os.getenv("SITE_URL") or "").rstrip("/")
+
 
 ORGANISATIONS = {
     "red_ant": {
@@ -39,7 +45,17 @@ ORGANISATIONS = {
 }
 
 
-def send_email(to: str, subject: str, body: str, html: str | None = None) -> None:
+# =========================================================
+# GENERAL EMAIL FUNCTION
+# =========================================================
+
+def send_email(
+    to: str,
+    subject: str,
+    body: str,
+    html: str | None = None,
+) -> None:
+
     missing = [
         name
         for name, value in [
@@ -60,6 +76,7 @@ def send_email(to: str, subject: str, body: str, html: str | None = None) -> Non
     message["From"] = EMAIL_FROM
     message["To"] = to
     message["Subject"] = subject
+
     message.set_content(body)
 
     if html:
@@ -71,16 +88,24 @@ def send_email(to: str, subject: str, body: str, html: str | None = None) -> Non
         server.send_message(message)
 
 
+# =========================================================
+# WELCOME EMAIL
+# =========================================================
+
 def send_welcome_email(
     to: str,
     full_name: str,
     temp_password: str,
     organisation: str = "red_ant",
 ) -> None:
+
     if not SITE_URL:
         raise RuntimeError("SITE_URL is not set in .env")
 
-    brand = ORGANISATIONS.get(organisation, ORGANISATIONS["red_ant"])
+    brand = ORGANISATIONS.get(
+        organisation,
+        ORGANISATIONS["red_ant"],
+    )
 
     organisation_name = brand["name"]
     first = (full_name.split() or [""])[0]
@@ -167,3 +192,127 @@ def send_welcome_email(
         text,
         html,
     )
+
+
+# =========================================================
+# NOTIFICATION EMAIL
+# =========================================================
+
+def send_notification_email(
+    to: str,
+    full_name: str,
+    title: str,
+    notification_message: str,
+    organisation: str = "red_ant",
+) -> None:
+
+    brand = ORGANISATIONS.get(
+        organisation,
+        ORGANISATIONS["red_ant"],
+    )
+
+    organisation_name = brand["name"]
+    colour = brand["colour"]
+    header_colour = brand["header"]
+
+    first = (full_name.split() or [""])[0]
+
+    greeting = (
+        f"Hello {first},"
+        if first
+        else "Hello,"
+    )
+
+    text = (
+        f"{greeting}\n\n"
+        f"{title}\n\n"
+        f"{notification_message}\n\n"
+        f"Regards,\n{organisation_name}"
+    )
+
+    safe_title = escape(title)
+    safe_message = escape(notification_message).replace("\n", "<br>")
+    safe_name = escape(first)
+    safe_organisation = escape(organisation_name)
+
+    html = f"""\
+<div style="font-family:Arial,Helvetica,sans-serif;background:#f1f3f7;padding:24px">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden">
+    <div style="background:{header_colour};padding:24px 28px">
+      <p style="margin:0;color:#ffffff;font-size:12px;letter-spacing:2px">
+        {safe_organisation}
+      </p>
+      <h2 style="color:#ffffff;margin-bottom:0">Notification</h2>
+    </div>
+    <div style="padding:28px;color:#1f2a44;font-size:15px;line-height:1.6">
+      <p>Hello {safe_name},</p>
+      <h3 style="color:{colour}">{safe_title}</h3>
+      <p>{safe_message}</p>
+      <p>Regards,<br><strong>{safe_organisation}</strong></p>
+    </div>
+  </div>
+</div>
+"""
+
+    send_email(
+        to,
+        title,
+        text,
+        html,
+    )
+
+
+# =========================================================
+# SAFE BACKGROUND EMAIL DELIVERY
+# =========================================================
+
+def send_notification_email_safely(
+    to: str,
+    full_name: str,
+    title: str,
+    notification_message: str,
+    organisation: str = "red_ant",
+) -> None:
+
+    try:
+        send_notification_email(
+            to=to,
+            full_name=full_name,
+            title=title,
+            notification_message=notification_message,
+            organisation=organisation,
+        )
+
+    except Exception:
+        logger.exception(
+            "Failed to send notification email to %s",
+            to,
+        )
+
+
+# =========================================================
+# QUEUE EMAILS FOR MULTIPLE RECIPIENTS
+# =========================================================
+
+def queue_notification_emails(
+    background_tasks: BackgroundTasks,
+    recipients: list,
+    title: str,
+    message: str,
+) -> None:
+
+    for recipient in recipients:
+
+        email = getattr(recipient, "email", None)
+
+        if not email:
+            continue
+
+        background_tasks.add_task(
+            send_notification_email_safely,
+            email,
+            getattr(recipient, "full_name", "") or "",
+            title,
+            message,
+            getattr(recipient, "organisation", None) or "red_ant",
+        )

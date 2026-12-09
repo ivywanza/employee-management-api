@@ -14,10 +14,12 @@ class LeaveRequestRequest(BaseModel):
     emergency_contact_phone: str
 
 
+
 class LeaveRequestResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
     applicant_name: str | None = None
+    organisation: str | None = None
     department: str | None = None
     leave_type: str
     start_date: date

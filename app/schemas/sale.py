@@ -42,3 +42,4 @@ class SaleResponse(BaseModel):
 class SaleReviewResponse(SaleResponse):
     associate_name: str
     associate_email: str
+    department: str | None = None
